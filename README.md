@@ -2,6 +2,8 @@
 
 A PostgreSQL client for Lerta, which speaks PostgreSQL's protocol itself, over std:net, so it needs no client library on the system.
 
+A package takes it as a dependency in its `package.llit`: `dependencies: { 'pg': 'github.com/lerta-lang/pg@0.1.0' }`.
+
 ```lerta
 import PostgreSQL from 'pg'
 
@@ -50,3 +52,7 @@ PG_TEST_PORT=5433 lerta test tests
 ```
 
 Without `PG_TEST_PORT`, those tests do not run.
+
+## License
+
+MIT or Apache-2.0, at your option: [LICENSE-MIT](LICENSE-MIT), [LICENSE-APACHE](LICENSE-APACHE).
