@@ -1,0 +1,31 @@
+# The errors of ErrorResponse, and the rows that the tags of commands count.
+import affected_of, error_of from '../src/connection'
+import assert_throws, describe, test from 'std:test'
+
+describe 'error_of', ->
+  test 'reads the SQLSTATE, the severity, the message and the detail', ->
+    body := b"SERREUR\0VERROR\0C23505\0Mduplicate key\0Dthe key (id)=(1) exists\0\0"
+    error := error_of(body)
+    assert error.code == '23505'
+    assert error.severity == 'ERROR'
+    assert error.message == 'duplicate key'
+    assert error.detail == 'the key (id)=(1) exists'
+
+  test 'takes the localized severity where the other is missing, and no detail', ->
+    error := error_of(b"SFATAL\0C28P01\0Mwrong password\0\0")
+    assert error.severity == 'FATAL'
+    assert error.detail == nil
+
+  test 'throws for a field whose letter is not UTF-8', ->
+    assert_throws IOError('the server sent an error of a field that is not UTF-8'), ->
+      error_of(b"\xffx\0\0")
+
+describe 'affected_of', ->
+  test 'reads the count of the tags that have one', ->
+    tags :=
+      'INSERT 0 5', 'UPDATE 3', 'DELETE 0', 'SELECT 7', 'MERGE 2', 'COPY 4', 'FETCH 1', 'MOVE 6'
+    assert tags.map(affected_of).to_array() == [5, 3, 0, 7, 2, 4, 1, 6]
+
+  test 'gives 0 for those that have none', ->
+    for tag in ['CREATE TABLE', 'BEGIN', 'SET']
+      assert affected_of(tag) == 0

@@ -1,0 +1,66 @@
+# SCRAM-SHA-256 (RFC 5802, RFC 7677), as the client of PostgreSQL's SASL authentication.
+import hmac, pbkdf2, sha256 from 'std:crypto'
+import secure_random_bytes from 'std:random'
+
+export SCRAM_SHA_256 := 'SCRAM-SHA-256'
+
+# The messages of the client, and the check of the server's signature. The user is left empty,
+# as PostgreSQL takes it from the startup message; the password is taken as it is, without
+# SASLprep, as libpq does for one that is not valid UTF-8.
+export class Scram
+  args
+    private
+      password: String
+      user := ''
+      nonce := secure_random_bytes(18).to_base64()
+  private var server_signature = b''
+
+  # The first message, without channel binding, which the client does not support.
+  first := (): Binary -> ('n,,' + @first_bare()).binary
+
+  # The final message, of the proof, for the server's first message.
+  final := (server_first: Binary): Binary ->
+    text := server_first.text() else throw malformed()
+    attributes := attributes_of(text)
+
+    # A mandatory extension fails it, as RFC 5802 says: the client knows none.
+    throw malformed() if 'm' in attributes
+    nonce := attributes['r'] else throw malformed()
+    salt := attributes['s']?.parse_base64() else throw malformed()
+    iterations := attributes['i']?.parse_int() else throw malformed()
+    throw IOError('the server changed the nonce of SCRAM') unless nonce.starts_with(@nonce)
+    throw malformed() if iterations < 1
+
+    salted := pbkdf2(SHA256, @password.binary, salt, iterations, 32)
+    client_key := hmac(SHA256, salted, b'Client Key')
+    without_proof := "c=biws,r=#{nonce}"
+    message := b"#{@first_bare()},#{text},#{without_proof}"
+    signature := hmac(SHA256, sha256(client_key), message)
+    proof := [
+      for i in 0..client_key.length
+        client_key[i] ^ signature[i]
+    ].to_binary()
+    @server_signature = hmac(SHA256, hmac(SHA256, salted, b'Server Key'), message)
+    b"#{without_proof},p=#{proof.to_base64()}"
+
+  # Throws unless the server's final message holds the signature that only a server that knows
+  # the password makes.
+  verify := (server_final: Binary): void ->
+    text := server_final.text() else throw malformed()
+    attributes := attributes_of(text)
+    throw IOError("the server refused SCRAM: #{error}") if error := attributes['e']
+    signature := attributes['v']?.parse_base64() else throw malformed()
+    if @server_signature.is_empty() or signature != @server_signature
+      throw IOError('the server sent a wrong signature of SCRAM')
+
+  private first_bare := -> "n=#{@user},r=#{@nonce}"
+
+# The attributes of a message, `a=value` apart by commas.
+attributes_of := (text: String) ->
+  attributes: Map<String, String>
+  for part in text.split(',')
+    (name, value) := part.split_once('=') else throw malformed()
+    attributes[name] = value
+  attributes
+
+malformed := -> IOError('the server sent a malformed message of SCRAM')

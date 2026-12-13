@@ -1,0 +1,57 @@
+# SCRAM-SHA-256 against the exchange of RFC 7677, whose user and nonce it is given.
+import Scram from '../src/auth'
+import assert_throws, describe, test from 'std:test'
+
+NONCE := 'rOprNGfwEbeRWgbNEkqO'
+SERVER_NONCE := "#{NONCE}%hvYDpWUa2RaTCAfuxFIlj)hNlF$k0"
+SERVER_FIRST := b"r=#{SERVER_NONCE},s=W22ZaJ0SNY7soEsUEjb6gQ==,i=4096"
+CLIENT_FINAL := "c=biws,r=#{SERVER_NONCE},p=dHzbZapWIk4jUhN+Ute9ytag9zjfMHgsqmmiz7AndVQ="
+SERVER_FINAL := b'v=6rriTRBi23WpRR/wtup+mMhUZUn/dB5nLTJRsjl95G4='
+
+scram := -> Scram(password: 'pencil', user: 'user', nonce: NONCE)
+
+describe 'Scram', ->
+  test 'sends the first message without channel binding', ->
+    assert scram().first() == b"n,,n=user,r=#{NONCE}"
+
+  test 'sends the proof of the password', ->
+    assert scram().final(SERVER_FIRST) == CLIENT_FINAL.binary
+
+  test "takes the server's signature", ->
+    client := scram()
+    client.final SERVER_FIRST
+    client.verify SERVER_FINAL
+
+  test 'refuses a wrong signature', ->
+    client := scram()
+    client.final SERVER_FIRST
+    assert_throws IOError('the server sent a wrong signature of SCRAM'), ->
+      client.verify b'v=AAAATRBi23WpRR/wtup+mMhUZUn/dB5nLTJRsjl95G4='
+
+  test 'refuses a signature before the proof', ->
+    assert_throws IOError('the server sent a wrong signature of SCRAM'), ->
+      scram().verify(SERVER_FINAL)
+
+  test 'tells the error that the server sends in place of its signature', ->
+    client := scram()
+    client.final SERVER_FIRST
+    assert_throws IOError('the server refused SCRAM: invalid-proof'), ->
+      client.verify b'e=invalid-proof'
+
+  test 'refuses a nonce that does not start with its own', ->
+    assert_throws IOError('the server changed the nonce of SCRAM'), ->
+      scram().final(b'r=other,s=W22ZaJ0SNY7soEsUEjb6gQ==,i=4096')
+
+  test 'refuses a malformed first message of the server', ->
+    for message in [
+      b''
+      b"r=#{NONCE}x,i=4096"
+      b"r=#{NONCE}x,s=!,i=4096"
+      b"r=#{NONCE}x,s=AA==,i=0"
+      b"r=#{NONCE}x,s=AA==,i=-1"
+      b"m=ext,r=#{NONCE}x,s=AA==,i=4096"
+    ]
+      assert_throws IOError('the server sent a malformed message of SCRAM'), ->
+        scram().final(message)
+
+  test 'makes a new nonce for each', -> assert Scram('a').first() != Scram('a').first()

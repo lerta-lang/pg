@@ -1,0 +1,19 @@
+# The server that the tests run against: `docker compose up -d --wait`, then
+# `PG_TEST_PORT=5433 lerta test tests`.
+services:
+  postgres:
+    image: postgres:17
+    environment:
+      POSTGRES_PASSWORD: postgres
+    ports:
+      - 127.0.0.1:5433:5432
+    volumes:
+      - ./tests/data/server.pem:/test/server.pem:ro
+      - ./tests/data/server.key:/test/server.key:ro
+      - ./tests/data/init.sh:/docker-entrypoint-initdb.d/init.sh:ro
+    tmpfs:
+      - /var/lib/postgresql/data
+    healthcheck:
+      test: [CMD, pg_isready, -h, 127.0.0.1, -U, postgres]
+      interval: 1s
+      retries: 60

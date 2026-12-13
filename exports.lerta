@@ -1,0 +1,4 @@
+# What the package gives: a client of PostgreSQL's protocol, written in Lerta.
+export PostgreSQLError from './src/error'
+export Row, Value from './src/row'
+export PostgreSQL, Transaction from './src/database'

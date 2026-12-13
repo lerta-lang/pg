@@ -1,0 +1,91 @@
+# The values of the text format: the parameters that a statement is run with, and the columns of
+# the rows that it gives, by the types that the server names them by.
+import Value from './row'
+import INFINITY from 'std:math'
+
+# The types, by their OIDs, that are read otherwise than as text.
+BOOL := 16
+BYTEA := 17
+INT8 := 20
+INT2 := 21
+INT4 := 23
+OID := 26
+FLOAT4 := 700
+FLOAT8 := 701
+
+# The OID that leaves the type of a parameter for the server to infer, as from its column.
+UNSPECIFIED := 0
+
+# The formats of the protocol.
+TEXT_FORMAT := 0
+BINARY_FORMAT := 1
+
+# A parameter as it is sent: the OID of its type, its format, and its bytes, nil for NULL. Bytes
+# go as bytea in the binary format, as they are; the others as text whose type the server infers.
+export struct Parameter
+  type: Int
+  format: Int
+  data: Binary?
+
+  static of := (value: Value): Parameter ->
+    case value
+      when nil then { type: UNSPECIFIED, format: TEXT_FORMAT, data: nil }
+      when Binary then { type: BYTEA, format: BINARY_FORMAT, data: value }
+      when Bool then text_parameter(value then 'true' else 'false')
+      when Int then text_parameter(value.to_string())
+      when Float then text_parameter(value.to_string())
+      when String then text_parameter(value)
+
+text_parameter := (text: String) ->
+  Parameter(type: UNSPECIFIED, format: TEXT_FORMAT, data: text.binary)
+
+# The value of a column of the type from its text, or its bytes for bytea.
+export value_of := (type: Int, data: Binary): Value ->
+  text := data.text() else throw IOError('the server sent text that is not UTF-8')
+  case type
+    when BOOL
+      case text
+        when 't' then true
+        when 'f' then false
+        else throw malformed(text, 'a boolean')
+    when INT2, INT4, INT8, OID then text.parse_int() else throw malformed(text, 'an integer')
+    when FLOAT4, FLOAT8 then float_of(text) else throw malformed(text, 'a float')
+    when BYTEA then bytea_of(text) else throw malformed(text, 'bytea')
+    else text
+
+# bytea as byteaout writes it: in hex after `\x`, or, where bytea_output is `escape`, its bytes
+# with a backslash doubled and the others that are not printable in three octal digits.
+bytea_of := (text: String) ->
+  return hex.parse_hex() if hex := text.without_prefix("\\x")
+  bytes := text.binary
+  out: Byte[]
+  var i = 0
+  while i < bytes.length
+    if bytes[i] != b'\'
+      out.push bytes[i]
+      i += 1
+    else if bytes.occurs_at(i, b'\\')
+      out.push bytes[i]
+      i += 2
+    else
+      return nil if i + 4 > bytes.length
+      var value = 0
+      for k in 1..4
+        digit := bytes[i + k]
+        return nil unless digit in b'0'..=b'7'
+        value = value * 8 + (digit - b'0').to_int()
+      byte := value.to_byte() else return nil
+      out.push byte
+      i += 4
+  out.to_binary()
+
+# As float8out writes them, the infinities by name. A NaN, which no Float holds, is an error.
+float_of := (text: String) ->
+  case text
+    when 'Infinity' then INFINITY
+    when '-Infinity' then -INFINITY
+    when 'NaN' then throw ValueError('a NaN, which a Float does not hold')
+    else text.parse_float()
+
+malformed := (text: String, expected: String) ->
+  IOError("the server sent '#{text}' for #{expected}")

@@ -1,0 +1,495 @@
+# The client against a server, as compose.yaml starts one: run with PG_TEST_PORT set to its port,
+# and without it these tests run none.
+import './data/ca.pem' as CA: String
+import PostgreSQL, PostgreSQLError, Transaction, Value from '../exports'
+import INFINITY from 'std:math'
+import env from 'std:process'
+import 'std:async'
+import sleep from 'std:time'
+import assert_rejects, assert_throws, describe, test from 'std:test'
+
+PORT := env['PG_TEST_PORT']?.parse_int()
+
+# A connection as the user of SCRAM, to the tests' database.
+connect := ({ user = 'scram', password = 'scram secret', tls = false }) ->
+  await PostgreSQL.connect(
+    '127.0.0.1'
+    port: PORT!
+    user: user
+    password: password
+    database: 'lerta_test'
+    tls: tls
+    trusted: tls then CA
+  )
+
+# The error that the promise is rejected with, of the server.
+error_of := <T>(promise: Promise<T>): Promise<PostgreSQLError> ->
+  try
+    await promise
+  catch error: PostgreSQLError
+    return error
+  throw ValueError('no error of the server')
+
+# A table of its own for each test, which the tests share the database with.
+var tables = 0
+new_table := (db: PostgreSQL, columns: String) ->
+  tables += 1
+  name := "t#{tables}"
+  await db.execute("DROP TABLE IF EXISTS #{name}")
+  await db.execute("CREATE TABLE #{name} (#{columns})")
+  name
+
+one := (db: PostgreSQL) -> (await db.query('SELECT 1 AS one'))[0].int('one')
+
+if PORT != nil
+  describe 'connect', ->
+    test 'authenticates by SCRAM-SHA-256', ->
+      db := await connect()
+      assert (await db.query('SELECT current_user AS u'))[0].text('u') == 'scram'
+
+    test 'authenticates a user that the server trusts', ->
+      assert await one(await connect(user: 'trusted', password: '')) == 1
+
+    test 'goes over TLS', ->
+      db := await connect(user: 'tls', password: 'tls secret', tls: true)
+      assert
+        (await db.query('SELECT ssl AS s FROM pg_stat_ssl WHERE pid = pg_backend_pid()'))[0].bool(
+          's'
+        ) == true
+
+    test 'sends the password in the clear over TLS', ->
+      assert await one(await connect(user: 'clear', password: 'clear secret', tls: true)) == 1
+
+    test 'refuses to send the password in the clear without TLS', ->
+      await assert_rejects(
+        IOError('the server asks for the password in the clear, which goes only over TLS')
+        connect(user: 'clear', password: 'clear secret')
+      )
+
+    test 'throws for md5, which it does not take', ->
+      await assert_rejects(
+        IOError('the server asks for authentication by md5, which the package does not take')
+        connect(user: 'md5', password: 'md5 secret')
+      )
+
+    test 'refuses a certificate that no trusted one signed', ->
+      await assert_rejects(
+        IOError(
+          'cannot start TLS with 127.0.0.1: the certificate is not signed by a trusted authority'
+        )
+        PostgreSQL.connect('127.0.0.1', port: PORT, user: 'tls', password: 'tls secret', tls: true)
+      )
+
+    test 'throws for a NUL in the user, the password or the database', ->
+      for (user, password, database, what) in [
+        ("a\0", '', 'x', 'the user')
+        ('a', "b\0", 'x', 'the password')
+        ('a', '', "x\0", 'the database')
+      ]
+        connecting := PostgreSQL.connect
+          '127.0.0.1', port: PORT, user: user, password: password, database: database
+        await assert_rejects(ValueError("#{what} holds a NUL byte"), connecting)
+
+    test 'throws for trusted that is not PEM', ->
+      connecting :=
+        PostgreSQL.connect('127.0.0.1', port: PORT, user: 'tls', tls: true, trusted: 'not pem')
+      await assert_rejects(ValueError('no certificate in the trusted certificates'), connecting)
+
+    test 'throws for trusted without tls', ->
+      await assert_rejects(
+        ValueError('trusted goes only with tls')
+        PostgreSQL.connect('127.0.0.1', port: PORT, user: 'tls', trusted: CA)
+      )
+
+    test 'refuses a user who needs TLS without it', ->
+      error := await error_of(connect(user: 'tls', password: 'tls secret'))
+      assert error.code == '28000'
+      assert error.severity == 'FATAL'
+
+    test 'refuses a wrong password', ->
+      error := await error_of(connect(password: 'wrong'))
+      assert error.code == '28P01'
+
+    test 'refuses a database that is not there', ->
+      promise := PostgreSQL.connect
+        '127.0.0.1', port: PORT, user: 'scram', password: 'scram secret', database: 'none'
+      assert (await error_of(promise)).code == '3D000'
+
+  describe 'query', ->
+    test 'reads each type of column', ->
+      db := await connect()
+      columns :=
+        'true AS b'
+        '2::int2 AS s'
+        '3 AS i'
+        '9000000000 AS l'
+        '1.5::float4 AS r'
+        '2.5::float8 AS d'
+        "'é' AS t"
+        "'\\x00ff'::bytea AS y"
+        '1.50::numeric AS n'
+        "DATE '2024-02-29' AS dt"
+      sql := "SELECT #{columns.join(', ')}"
+      row := (await db.query(sql))[0]
+      assert row.bool('b') == true
+      assert row.int('s') == 2
+      assert row.int('i') == 3
+      assert row.int('l') == 9000000000
+      assert row.float('r') == 1.5
+      assert row.float('d') == 2.5
+      assert row.text('t') == 'é'
+      assert row.blob('y') == b"\0\xff"
+      assert row.text('n') == '1.50'
+      assert row.text('dt') == '2024-02-29'
+
+    test 'reads the infinities, and throws for a NaN', ->
+      db := await connect()
+      row := (await db.query("SELECT 'Infinity'::float8 AS p, '-Infinity'::float8 AS m"))[0]
+      assert row.float('p')! > 1e308
+      assert row.float('m')! < -1e308
+      await assert_rejects(
+        ValueError('a NaN, which a Float does not hold')
+        db.query("SELECT 'NaN'::float8 AS n")
+      )
+      assert await one(db) == 1
+
+    test 'reads NULL as nil', ->
+      db := await connect()
+      row := (await db.query('SELECT NULL AS a, 1 AS b, NULL::int AS c'))[0]
+      assert row.value('a') == nil
+      assert row.int('b') == 1
+      assert row.int('c') == nil
+
+    test 'sends each type of parameter', ->
+      db := await connect()
+      values: Value[] = [true, -9000000000, 0.30000000000000004, 'héllo', b"\0\xff", nil]
+      sql :=
+        'SELECT $1::bool AS b, $2::int8 AS i, $3::float8 AS f, $4::text AS s, $5 AS y, $6::int AS n'
+      row := (await db.query(sql, values))[0]
+      assert row.bool('b') == true
+      assert row.int('i') == -9000000000
+      assert row.float('f') == 0.30000000000000004
+      assert row.text('s') == 'héllo'
+      assert row.blob('y') == b"\0\xff"
+      assert row.value('n') == nil
+
+    test 'sends parameters whose types the server infers from their columns', ->
+      db := await connect()
+      table := await new_table(db, 'id uuid, at timestamptz, flag boolean')
+      id := '0b5e7f0c-6d2a-4f53-9b0e-2b1a6a3d8c11'
+      await db.execute(
+        "INSERT INTO #{table} VALUES ($1, $2, $3)"
+        [id, '2024-02-29 13:04:05+00', true]
+      )
+      row := (await db.query("SELECT id, flag FROM #{table} WHERE id = $1", [id]))[0]
+      assert row.text('id') == id
+      assert row.bool('flag') == true
+
+    test 'sends the infinities', ->
+      db := await connect()
+      values: Value[] = [INFINITY, -INFINITY]
+      row := (await db.query('SELECT $1::float8 AS p, $2::float8 AS m', values))[0]
+      assert row.float('p') == INFINITY
+      assert row.float('m') == -INFINITY
+
+    test 'reads bytea in the escape format, where the session sets it', ->
+      db := await connect()
+      await db.execute("SET bytea_output = 'escape'")
+      assert (await db.query("SELECT '\\x5c00ff41'::bytea AS y"))[0].blob('y') == b"\\\0\xffA"
+
+    test 'gives the names of the columns in their order', ->
+      db := await connect()
+      assert (await db.query('SELECT 1 AS b, 2 AS a, 3 AS c'))[0].names() == ['b', 'a', 'c']
+
+    test 'throws for SQL that holds a NUL, and runs the next statement', ->
+      db := await connect()
+      await assert_rejects(ValueError('the SQL holds a NUL byte'), db.query("SELECT 1\0"))
+      assert await one(db) == 1
+
+    test 'throws for more parameters than the protocol counts', ->
+      db := await connect()
+      values: Value[] = [nil for _ in 0..65536]
+      await assert_rejects(
+        ValueError('65536 parameters, more than 65535')
+        db.query('SELECT 1', values)
+      )
+
+      # As many as it counts go to the server, which cannot tell the types of those unused.
+      assert (await error_of(db.query('SELECT 1', values[1..]))).code == '42P18'
+
+    test 'gives 0 of an empty statement', ->
+      db := await connect()
+      assert await db.execute('') == 0
+
+    test 'throws for text that is not UTF-8, and runs the next statement', ->
+      db := await connect()
+      await db.execute("SET client_encoding TO 'LATIN1'")
+      await assert_rejects(
+        IOError('the server sent text that is not UTF-8')
+        db.query('SELECT chr(233) AS c')
+      )
+      assert await one(db) == 1
+
+    test 'throws the fatal error that ends the connection', ->
+      db := await connect()
+      error := await error_of(db.execute('SELECT pg_terminate_backend(pg_backend_pid())'))
+      assert error.code == '57P01'
+      assert error.severity == 'FATAL'
+      await assert_rejects(ValueError('the connection is closed'), db.query('SELECT 1'))
+
+    test 'drops the notifications that come', ->
+      db := await connect()
+      await db.execute('LISTEN lerta_test')
+      await db.execute("NOTIFY lerta_test, 'hi'")
+      assert await one(db) == 1
+
+    test 'fails COPY FROM STDIN, and runs the next statement', ->
+      db := await connect()
+      table := await new_table(db, 'id int')
+      assert (await error_of(db.execute("COPY #{table} FROM STDIN"))).code == '57014'
+      assert await one(db) == 1
+
+    test 'drops what COPY TO STDOUT sends, and counts it', ->
+      db := await connect()
+      table := await new_table(db, 'id int')
+      await db.execute("INSERT INTO #{table} VALUES (1), (2)")
+      assert await db.execute("COPY #{table} TO STDOUT") == 2
+      assert await one(db) == 1
+
+    test 'sends and reads a value longer than a read', ->
+      db := await connect()
+      long := 'x'.repeat(1000000)
+      assert (await db.query('SELECT $1::text AS t', [long]))[0].text('t') == long
+
+    test 'throws for a column of another type, or of no such name', ->
+      db := await connect()
+      row := (await db.query("SELECT 'x' AS s"))[0]
+      assert_throws CastError("column 's' is a String, not a Bool"), -> row.bool('s')
+      assert_throws ValueError("no column named 'n'"), -> row.value('n')
+
+    test 'gives no rows of a statement that gives none', ->
+      db := await connect()
+      table := await new_table(db, 'id int')
+      assert (await db.query("SELECT * FROM #{table}")).is_empty()
+      assert (await db.query("INSERT INTO #{table} VALUES (1)")).is_empty()
+
+    test 'gives the rows of RETURNING', ->
+      db := await connect()
+      table := await new_table(db, 'id serial, name text')
+      rows :=
+        await db.query("INSERT INTO #{table} (name) VALUES ($1), ($2) RETURNING id", ['a', 'b'])
+      assert rows.map((row) -> row.int('id')).to_array() == [1, 2]
+
+    test 'throws for columns of one name', ->
+      db := await connect()
+      await assert_rejects(
+        ValueError("two columns named 'a': name them apart with AS")
+        db.query('SELECT 1 AS a, 2 AS a')
+      )
+
+    test 'throws for a count of parameters that differs, and runs the next statement', ->
+      db := await connect()
+      assert (await error_of(db.query('SELECT $1::int, $2::int', [1]))).code == '08P01'
+      assert (await error_of(db.query('SELECT $1::int', [1, 2]))).code == '42P18'
+      assert await one(db) == 1
+
+    test 'throws for two statements at once', ->
+      db := await connect()
+      assert (await error_of(db.query('SELECT 1; SELECT 2'))).code == '42601'
+
+    test "throws the server's error, and runs the next statement", ->
+      db := await connect()
+      error := await error_of(db.query('SELECT * FROM no_such_table'))
+      assert error.code == '42P01'
+      assert error.severity == 'ERROR'
+      assert await one(db) == 1
+
+    test 'runs statements called at once one after another', ->
+      db := await connect()
+      queries := [
+        for n in 0..10
+          db.query('SELECT $1::int AS n', [n])
+      ]
+      results := await queries.awaited()
+      assert results.map((rows) -> rows[0].int('n')).to_array() == [n for n in 0..10]
+
+    test 'runs those before and after one cancelled while it waits its turn', ->
+      db := await connect()
+      first := db.query('SELECT pg_sleep(0.2), 1 AS n')
+      second := db.query('SELECT 2 AS n')
+      third := db.query('SELECT 3 AS n')
+      second.cancel()
+      await assert_rejects(CancelledError('cancelled'), second)
+      assert (await first)[0].int('n') == 1
+      assert (await third)[0].int('n') == 3
+      assert await one(db) == 1
+
+    test 'closes the connection for a statement cancelled in its exchange', ->
+      db := await connect()
+      running := db.query('SELECT pg_sleep(1)')
+      waiting := db.query('SELECT 1')
+      await sleep(0.1)
+      running.cancel()
+      await assert_rejects(CancelledError('cancelled'), running)
+      await assert_rejects(ValueError('the connection is closed'), waiting)
+
+  describe 'execute', ->
+    test 'gives the rows changed', ->
+      db := await connect()
+      table := await new_table(db, 'id serial, name text')
+      assert await db.execute("INSERT INTO #{table} (name) VALUES ($1), ($2)", ['ann', 'bob']) == 2
+      assert await db.execute("UPDATE #{table} SET name = 'x' WHERE id > $1", [1]) == 1
+      assert await db.execute("DELETE FROM #{table}") == 2
+
+    test 'gives 0 for a statement that counts none', ->
+      db := await connect()
+      assert await db.execute('SET search_path = public') == 0
+
+    test 'throws for a duplicate key, with its detail', ->
+      db := await connect()
+      table := await new_table(db, 'id int PRIMARY KEY')
+      await db.execute("INSERT INTO #{table} VALUES (1)")
+      error := await error_of(db.execute("INSERT INTO #{table} VALUES (1)"))
+      assert error.code == '23505'
+      assert error.detail == 'Key (id)=(1) already exists.'
+
+  describe 'transaction', ->
+    count := (db: PostgreSQL, table: String) ->
+      (await db.query("SELECT COUNT(*) AS n FROM #{table}"))[0].int('n')
+
+    test 'commits once the body ends', ->
+      db := await connect()
+      table := await new_table(db, 'id int')
+      await db.transaction((tx) -> await tx.execute("INSERT INTO #{table} VALUES (1)"))
+      assert await count(db, table) == 1
+
+    test 'rolls back if the body throws, and throws again', ->
+      db := await connect()
+      table := await new_table(db, 'id int')
+      body := (tx: Transaction): Promise ->
+        await tx.execute("INSERT INTO #{table} VALUES (1)")
+        throw ValueError('stop')
+      await assert_rejects(ValueError('stop'), db.transaction(body))
+      assert await count(db, table) == 0
+
+    test "rolls back after the server's error, which aborts the transaction", ->
+      db := await connect()
+      table := await new_table(db, 'id int')
+      body := (tx: Transaction): Promise ->
+        await tx.execute("INSERT INTO #{table} VALUES (1)")
+        await tx.execute('SELECT * FROM no_such_table')
+      assert (await error_of(db.transaction(body))).code == '42P01'
+      assert await count(db, table) == 0
+      assert await one(db) == 1
+
+    test 'throws for a commit that the server rolls back, as of a body that caught an error', ->
+      db := await connect()
+      table := await new_table(db, 'id int PRIMARY KEY')
+      body := (tx: Transaction): Promise ->
+        await tx.execute("INSERT INTO #{table} VALUES (1)")
+        await error_of(tx.execute("INSERT INTO #{table} VALUES (1)"))
+      error := await error_of(db.transaction(body))
+      assert error.code == '25P02'
+      assert await count(db, table) == 0
+      assert await one(db) == 1
+
+    test 'throws the error of a commit, as of a constraint that it checks', ->
+      db := await connect()
+      table := await new_table(db, 'id int UNIQUE DEFERRABLE INITIALLY DEFERRED')
+      body := (tx: Transaction): Promise -> await tx.execute("INSERT INTO #{table} VALUES (1), (1)")
+      assert (await error_of(db.transaction(body))).code == '23505'
+      assert await count(db, table) == 0
+      assert await one(db) == 1
+
+    test 'rolls back a body that is cancelled', ->
+      db := await connect()
+      table := await new_table(db, 'id int')
+      body := (tx: Transaction) ->
+        await tx.execute("INSERT INTO #{table} VALUES (1)")
+        await sleep(1)
+      running := db.transaction(body)
+      await sleep(0.1)
+      running.cancel()
+      await assert_rejects(CancelledError('cancelled'), running)
+      assert await count(db, table) == 0
+
+    test 'rolls back one inside another alone', ->
+      db := await connect()
+      table := await new_table(db, 'id int')
+      outer := (tx: Transaction) ->
+        await tx.execute("INSERT INTO #{table} VALUES (1)")
+        inner := (inner_tx: Transaction): Promise ->
+          await inner_tx.execute("INSERT INTO #{table} VALUES (2)")
+          await inner_tx.execute('SELECT * FROM no_such_table')
+        assert (await error_of(tx.transaction(inner))).code == '42P01'
+      await db.transaction(outer)
+      assert await count(db, table) == 1
+
+    test "rolls back one inside another whose body caught the server's error, and goes on", ->
+      db := await connect()
+      table := await new_table(db, 'id int PRIMARY KEY')
+      outer := (tx: Transaction): Promise ->
+        await tx.execute("INSERT INTO #{table} VALUES (1)")
+        inner := (inner_tx: Transaction): Promise ->
+          await inner_tx.execute("INSERT INTO #{table} VALUES (2)")
+          await error_of(inner_tx.execute("INSERT INTO #{table} VALUES (1)"))
+        assert (await error_of(tx.transaction(inner))).code == '25P02'
+        await tx.execute("INSERT INTO #{table} VALUES (3)")
+      await db.transaction(outer)
+      ids := (await db.query("SELECT id FROM #{table} ORDER BY id"))
+        .map((row) -> row.int('id'))
+        .to_array()
+      assert ids == [1, 3]
+
+    test 'commits one inside another with the outer', ->
+      db := await connect()
+      table := await new_table(db, 'id int')
+      outer := (tx: Transaction) ->
+        await tx.execute("INSERT INTO #{table} VALUES (1)")
+        await tx.transaction((inner) -> await inner.execute("INSERT INTO #{table} VALUES (2)"))
+      await db.transaction(outer)
+      assert await count(db, table) == 2
+
+    test 'throws for a second started at once', ->
+      db := await connect()
+      first := db.transaction((_tx) -> pass)
+      await assert_rejects(ValueError('a transaction is open'), db.transaction((_tx) -> pass))
+      await first
+
+    test 'throws for its handle once it has ended, or while one inside it is open', ->
+      db := await connect()
+      var kept: Transaction?
+      outer := (tx: Transaction) ->
+        kept = tx
+        inner := (_inner: Transaction) ->
+          await assert_rejects(ValueError('a transaction inside it is open'), tx.query('SELECT 1'))
+        await tx.transaction(inner)
+      await db.transaction(outer)
+      ended := ValueError('the transaction has ended')
+      await assert_rejects(ended, kept!.query('SELECT 1'))
+      await assert_rejects(ended, kept!.execute('SELECT 1'))
+      await assert_rejects(ended, kept!.transaction((_tx) -> pass))
+
+    test "throws for the database's statements while it is open", ->
+      db := await connect()
+      body := (_tx: Transaction) ->
+        await assert_rejects(ValueError('a transaction is open'), db.query('SELECT 1'))
+      await db.transaction(body)
+
+  describe 'close', ->
+    test 'makes the methods throw', ->
+      db := await connect()
+      db.close()
+      db.close()
+      closed := ValueError('the connection is closed')
+      await assert_rejects(closed, db.query('SELECT 1'))
+      await assert_rejects(closed, db.execute('SELECT 1'))
+      await assert_rejects(closed, db.transaction((_tx) -> pass))
+
+    test 'rejects the statements still waiting', ->
+      db := await connect()
+      first := db.query('SELECT pg_sleep(0.1)')
+      second := db.query('SELECT 1')
+      db.close()
+      await assert_rejects(IOError("cannot read from 127.0.0.1:#{PORT}"), first)
+      await assert_rejects(ValueError('the connection is closed'), second)

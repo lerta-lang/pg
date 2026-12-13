@@ -1,0 +1,160 @@
+# The startup against a server of the test's own, which answers as no PostgreSQL does, or should.
+import PostgreSQL, PostgreSQLError from '../exports'
+import Reader, Writer from '../src/message'
+import listen_tcp, Socket from 'std:net'
+import assert_rejects, describe, test from 'std:test'
+
+# Connects to a server that runs the script on the connection that it accepts, and runs `using` on
+# the connection.
+connect_to := (
+  script: (Socket) -> Promise
+  { tls = false, using: (PostgreSQL) -> Promise = (db) -> db.close() }
+) ->
+  listener := listen_tcp('127.0.0.1')
+  served := (->
+    socket := await listener.accept()
+    try
+      await script(socket)
+    finally
+      socket.close()
+  )()
+  try
+    await using(
+      await PostgreSQL.connect('127.0.0.1', port: listener.port, user: 'u', password: 'p', tls: tls)
+    )
+  finally
+    await served
+    listener.close()
+
+# The body of the next message that the client sends, of a type or, at the start, of none.
+read_body := (socket: Socket, { typed = true }) ->
+  reader := socket.reader
+  await reader.read_exactly(1) if typed
+  length := Reader((await reader.read_exactly(4))!).int(4)
+  (await reader.read_exactly(length - 4))!
+
+# An authentication request of the code, with the data after it.
+request := (code: Int, data: Binary = b'') ->
+  writer := Writer()
+  writer.int 4, code
+  writer.data data
+  writer.message(b'R')
+
+error_message := (body: Binary) ->
+  writer := Writer()
+  writer.data body
+  writer.message(b'E')
+
+notice := ->
+  writer := Writer()
+  writer.data b"Mhello\0\0"
+  writer.message(b'N')
+
+# A message of the type with an empty body.
+typed := (type: Byte) -> Writer().message(type)
+
+ready := ->
+  writer := Writer()
+  writer.data b'I'
+  writer.message(b'Z')
+
+describe 'connect', ->
+  test 'throws the error that the server sends after it has authenticated', ->
+    script := (socket: Socket) ->
+      await read_body(socket, typed: false)
+      await socket.write(request(0) + error_message(b"VFATAL\0C53300\0Mtoo many connections\0\0"))
+    try
+      await connect_to(script)
+      assert false
+    catch error: PostgreSQLError
+      assert error.code == '53300'
+      assert error.message == 'too many connections'
+
+  test 'passes over the notices that come before it has authenticated', ->
+    script := (socket: Socket) ->
+      await read_body(socket, typed: false)
+      await socket.write(notice() + request(0) + notice() + ready())
+    await connect_to(script)
+
+  test 'throws for bytes that come before TLS', ->
+    script := (socket: Socket) ->
+      await read_body(socket, typed: false)
+      await socket.write(b'Sx')
+    await assert_rejects(IOError('the server sent bytes before TLS'), connect_to(script, tls: true))
+
+  test 'throws for a message shorter than its length', ->
+    script := (socket: Socket) ->
+      await read_body(socket, typed: false)
+      await socket.write(b"R\0\0\0\x02")
+    await assert_rejects(
+      IOError('the server sent a message shorter than its length')
+      connect_to(script)
+    )
+
+  test 'throws for a step of SCRAM before SASL', ->
+    for code in [11, 12]
+      script := (socket: Socket) ->
+        await read_body(socket, typed: false)
+        await socket.write(request(code))
+      await assert_rejects(
+        IOError("the server sent a message of type 'R' out of place")
+        connect_to(script)
+      )
+
+  test 'throws for a message out of place after it has authenticated', ->
+    script := (socket: Socket) ->
+      await read_body(socket, typed: false)
+      await socket.write(request(0) + typed(b'D'))
+    await assert_rejects(
+      IOError("the server sent a message of type 'D' out of place")
+      connect_to(script)
+    )
+
+  test 'closes the connection for a message out of place in a statement', ->
+    script := (socket: Socket) ->
+      await read_body(socket, typed: false)
+      await socket.write(request(0) + ready())
+      await socket.reader.read(65536)
+      await socket.write(typed(b'R'))
+    use := (db: PostgreSQL) ->
+      await assert_rejects(
+        IOError("the server sent a message of type 'R' out of place")
+        db.query('SELECT 1')
+      )
+      await assert_rejects(ValueError('the connection is closed'), db.query('SELECT 1'))
+    await connect_to(script, using: use)
+
+  test 'throws for a server that does not take TLS', ->
+    script := (socket: Socket) ->
+      await read_body(socket, typed: false)
+      await socket.write(b'N')
+    await assert_rejects(IOError('the server does not take TLS'), connect_to(script, tls: true))
+
+  test 'throws for SASL without SCRAM-SHA-256', ->
+    script := (socket: Socket) ->
+      await read_body(socket, typed: false)
+      await socket.write(request(10, b"SCRAM-SHA-256-PLUS\0\0"))
+    way := 'SASL by SCRAM-SHA-256-PLUS'
+    message := "the server asks for authentication by #{way}, which the package does not take"
+    await assert_rejects(IOError(message), connect_to(script))
+
+  test 'throws for a way to authenticate that it does not know', ->
+    script := (socket: Socket) ->
+      await read_body(socket, typed: false)
+      await socket.write(request(7))
+    message := 'the server asks for a way to authenticate that the package does not take'
+    await assert_rejects(IOError(message), connect_to(script))
+
+  test 'throws for SCRAM that ends without the signature of the server', ->
+    script := (socket: Socket) ->
+      await read_body(socket, typed: false)
+      await socket.write(request(10, b"SCRAM-SHA-256\0\0"))
+      first := (await read_body(socket)).text()!
+      nonce := first.after('r=')!
+      await socket.write(request(11, b"r=#{nonce}x,s=AAAA,i=1"))
+      await read_body(socket)
+      await socket.write(request(0))
+    await assert_rejects(
+      IOError('the server ended SCRAM without its signature')
+      connect_to(script)
+    )

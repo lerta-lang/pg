@@ -1,0 +1,50 @@
+# The values of the text format: the parameters that go, and the columns that come by their types.
+import Value from '../src/row'
+import Parameter, value_of from '../src/values'
+import INFINITY from 'std:math'
+import assert_throws, describe, test from 'std:test'
+
+describe 'Parameter.of', ->
+  test 'sends NULL without bytes', ->
+    assert Parameter.of(nil) == { type: 0, format: 0, data: nil }
+  test 'sends bytes as bytea in the binary format', ->
+    assert Parameter.of(b"\0\xff") == { type: 17, format: 1, data: b"\0\xff" }
+
+  test 'sends the others as text whose type the server infers', ->
+    values: Value[] = [true, false, -42, 1.5, 'é']
+    texts := ['true', 'false', '-42', '1.5', 'é']
+    for (value, text) in values.zip(texts)
+      assert Parameter.of(value) == { type: 0, format: 0, data: text.binary }
+
+describe 'value_of', ->
+  test 'reads booleans', ->
+    assert value_of(16, b't') == true
+    assert value_of(16, b'f') == false
+
+  test 'reads the integers of each size, and OIDs', ->
+    for type in [20, 21, 23, 26]
+      assert value_of(type, b'-12') == -12
+
+  test 'reads floats, the infinities by name', ->
+    assert value_of(701, b'1.5') == 1.5
+    assert value_of(700, b'Infinity') == INFINITY
+    assert value_of(701, b'-Infinity') == -INFINITY
+
+  test 'refuses a NaN', ->
+    assert_throws ValueError('a NaN, which a Float does not hold'), -> value_of(701, b'NaN')
+
+  test 'reads bytea in hex', -> assert value_of(17, b"\\x00ff") == b"\0\xff"
+  test 'reads bytea in the escape format', ->
+    assert value_of(17, b'a\\b\000\377') == b"a\\b\0\xff"
+
+  test 'refuses bytea in the escape format that is malformed', ->
+    for text in ['\9', '\00', '\400', 'a\']
+      assert_throws IOError("the server sent '#{text}' for bytea"), -> value_of(17, text.binary)
+
+  test 'reads other types as their text', -> assert value_of(1700, b'1.50') == '1.50'
+
+  test 'refuses text that is not of its type', ->
+    assert_throws IOError("the server sent 'x' for a boolean"), -> value_of(16, b'x')
+    assert_throws IOError("the server sent '1.5' for an integer"), -> value_of(23, b'1.5')
+    assert_throws IOError("the server sent '\\x0' for bytea"), -> value_of(17, b"\\x0")
+    assert_throws IOError('the server sent text that is not UTF-8'), -> value_of(25, b"\xff")

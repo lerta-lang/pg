@@ -1,0 +1,337 @@
+# A connection to the server: its startup and authentication, and the statements that it runs, one
+# at a time.
+import Scram, SCRAM_SHA_256 from './auth'
+import PostgreSQLError from './error'
+import Channel, Message, Reader, Writer from './message'
+import Value from './row'
+import Parameter from './values'
+import Signal from 'std:async'
+import connect_tcp, upgrade_tls from 'std:net'
+
+# The protocol's version, 3.0, and the code that asks for TLS in its place.
+PROTOCOL := 196608
+SSL_REQUEST := 80877103
+
+# The requests of authentication, as the server numbers them.
+AUTH_OK := 0
+AUTH_CLEARTEXT := 3
+AUTH_MD5 := 5
+AUTH_SASL := 10
+AUTH_SASL_CONTINUE := 11
+AUTH_SASL_FINAL := 12
+
+# A column of the rows that a statement gives, as RowDescription tells it.
+export struct Column
+  name: String
+  type: Int
+
+# What a statement gives: its command's tag, as `INSERT 0 5`, and its rows, as the
+# server sent them, which are read once the exchange is over, so that a value that cannot be read
+# leaves none of it unread.
+export struct Result
+  tag: String
+  columns: Column[]
+  rows: Binary[]
+
+# Where and as whom the client connects.
+export struct Options
+  host: String
+  port: Int
+  user: String
+  password: String
+  database: String?
+  tls: Bool
+  trusted: String?
+
+export class Connection
+  args
+    private channel: Channel
+
+  # Statements wait for those before them, as the server takes one at a time: each waiting has a
+  # Signal of its own, which the one before resolves to hand on its turn, so that a cancel of one
+  # that waits rejects only its own.
+  private
+    var busy = false
+    waiting: Signal[] = []
+
+  static open := (options: Options): Promise<Connection> ->
+    socket := await connect_tcp(options.host, options.port)
+    connection := Connection(Channel(socket))
+    try
+      await connection.start(options)
+    catch error: Error
+      # The channel's socket, which TLS may have replaced, rather than the plain one.
+      connection.close()
+      throw error
+    connection
+
+  # Runs the statement with its parameters by place, for `$1` and on.
+  run := (sql: String, parameters: Value[]): Promise<Result> ->
+    await @exclusive(-> await @execute(sql, parameters))
+
+  # Closed by its user, or by an error that broke an exchange.
+  private var closed = false
+
+  is_closed := (): Bool -> @closed
+
+  close := (): void ->
+    return if @closed
+    @closed = true
+    @channel.socket.close()
+
+  private
+    exclusive := <T>(statement: () -> Promise<T>): Promise<T> ->
+      await @take_turn()
+      try
+        throw closed_error() if @closed
+        await statement()
+      catch error: PostgreSQLError | ValueError
+        throw error
+      catch error: Error
+        # Another error, a cancel too, may come in the middle of an exchange, which nothing can read
+        # on from.
+        @close()
+        throw error
+      finally
+        @hand_on_turn()
+
+    take_turn := ->
+      unless @busy
+        @busy = true
+        return
+      turn := Signal()
+      @waiting.push turn
+      try
+        await turn.promise()
+      catch error: CancelledError
+        # Handed the turn as the cancel came, which is then the next one's.
+        @hand_on_turn() unless @waiting.remove(turn)
+        throw error
+
+    hand_on_turn := ->
+      if @waiting.is_empty()
+        @busy = false
+      else
+        @waiting.remove_at(0).resolve()
+
+    start := (options: Options) ->
+      if options.tls
+        request := Writer()
+        request.int 4, SSL_REQUEST
+        await @channel.send(request.untyped())
+        throw IOError('the server does not take TLS') unless await @channel.receive_byte() == b'S'
+
+        # Bytes after the answer could be sent in plain text to be read as if TLS had brought them.
+        # Those that come later still, before the handshake, upgrade_tls refuses, by a ValueError.
+        throw IOError('the server sent bytes before TLS') if @channel.socket.reader.buffered() > 0
+        @channel.socket = await upgrade_tls(@channel.socket, options.host, trusted: options.trusted)
+
+      startup := Writer()
+      startup.int 4, PROTOCOL
+      startup.terminated 'user'
+      startup.terminated options.user
+      if database := options.database
+        startup.terminated 'database'
+        startup.terminated database
+      startup.terminated 'client_encoding'
+      startup.terminated 'UTF8'
+      startup.int 1, 0
+      await @channel.send(startup.untyped())
+      await @authenticate(options)
+
+      # The server's parameters and the key that cancels, which the client does not use, up to
+      # the first ReadyForQuery.
+      while true
+        message := await @channel.receive()
+        case message.type
+          when b'S', b'K', b'N' then pass
+          when b'Z' then return
+          when b'E' then throw error_of(message.body)
+          else throw unexpected(message)
+
+    # Answers what the server asks, until it accepts or refuses.
+    authenticate := (options: Options) ->
+      var scram: Scram?
+      while true
+        message := await @channel.receive()
+        continue if message.type == b'N'
+        throw error_of(message.body) if message.type == b'E'
+        throw unexpected(message) unless message.type == b'R'
+        reader := Reader(message.body)
+        case reader.int(4)
+          when AUTH_OK
+            # A server that skips SCRAM's last step could be one that does not know the password.
+            throw IOError('the server ended SCRAM without its signature') if scram
+            return
+          when AUTH_CLEARTEXT
+            throw cleartext_without_tls() unless options.tls
+            password := Writer()
+            password.terminated options.password
+            await @channel.send(password.message(b'p'))
+          when AUTH_MD5 then throw unknown_way('md5')
+          when AUTH_SASL
+            mechanisms: String[]
+            while true
+              mechanism := reader.terminated()
+              break if mechanism.is_empty()
+              mechanisms.push mechanism
+            throw unknown_way("SASL by #{mechanisms.join(', ')}") unless SCRAM_SHA_256 in mechanisms
+            current := Scram(options.password)
+            scram = current
+            first := current.first()
+            initial := Writer()
+            initial.terminated SCRAM_SHA_256
+            initial.int 4, first.length
+            initial.data first
+            await @channel.send(initial.message(b'p'))
+          when AUTH_SASL_CONTINUE
+            current := scram else throw unexpected(message)
+            response := Writer()
+            response.data current.final(reader.rest())
+            await @channel.send(response.message(b'p'))
+          when AUTH_SASL_FINAL
+            current := scram else throw unexpected(message)
+            current.verify reader.rest()
+            scram = nil
+          else
+            throw IOError(
+              'the server asks for a way to authenticate that the package does not take'
+            )
+
+    # Parse, Bind, Describe, Execute and Sync at once, of the unnamed statement and portal, and
+    # their answers up to ReadyForQuery, which comes after an error too.
+    execute := (sql: String, parameters: Value[]) ->
+      check_no_nul sql, 'the SQL'
+      if parameters.length > MAX_PARAMETERS
+        throw ValueError("#{parameters.length} parameters, more than #{MAX_PARAMETERS}")
+      sent := parameters.map(Parameter.of).to_array()
+      await @channel.send(parse_message(sql, sent) + bind_message(sent) + DESCRIBE + EXECUTE + SYNC)
+      var error: PostgreSQLError?
+      var tag = ''
+      var columns: Column[]
+      rows: Binary[]
+      while true
+        message := await @channel.receive()
+        case message.type
+          # Notices, parameters, notifications, and what COPY TO STDOUT sends, are dropped.
+          when b'1', b'2', b'n', b'I', b'N', b'S', b'A', b'H', b'd', b'c' then pass
+          when b'T' then columns = columns_of(message.body)
+          when b'D' then rows.push(message.body)
+          when b'C' then tag = Reader(message.body).terminated()
+          # COPY FROM STDIN, which the server waits on until it is failed, ignoring the Sync sent
+          # before, so that another follows.
+          when b'G' then await @channel.send(COPY_FAIL + SYNC)
+          when b'E'
+            current := error_of(message.body)
+
+            # The server closes the connection after a fatal error, without ReadyForQuery.
+            if current.severity in ['FATAL', 'PANIC']
+              @close()
+              throw current
+            error = current
+          when b'Z' then break
+          else throw unexpected(message)
+      throw error if error
+      Result(tag, columns, rows)
+
+# The most parameters that a count of two bytes holds.
+MAX_PARAMETERS := 0xFFFF
+
+COPY_FAIL := copy_fail_message()
+
+DESCRIBE := describe_message()
+EXECUTE := execute_message()
+SYNC := Writer().message(b'S')
+
+parse_message := (sql: String, parameters: Parameter[]) ->
+  writer := Writer()
+  writer.terminated ''
+  writer.terminated sql
+  writer.int 2, parameters.length
+  writer.int 4, parameter.type for parameter in parameters
+  writer.message(b'P')
+
+bind_message := (parameters: Parameter[]) ->
+  writer := Writer()
+  writer.terminated ''
+  writer.terminated ''
+  writer.int 2, parameters.length
+  writer.int 2, parameter.format for parameter in parameters
+  writer.int 2, parameters.length
+  for parameter in parameters
+    if data := parameter.data
+      writer.int 4, data.length
+      writer.data data
+    else
+      writer.int 4, -1
+
+  # The results all in the text format.
+  writer.int 2, 0
+  writer.message(b'B')
+
+copy_fail_message := ->
+  writer := Writer()
+  writer.terminated 'COPY FROM STDIN is not supported'
+  writer.message(b'f')
+
+describe_message := ->
+  writer := Writer()
+  writer.data b'P'
+  writer.terminated ''
+  writer.message(b'D')
+
+execute_message := ->
+  writer := Writer()
+  writer.terminated ''
+  writer.int 4, 0  # All the rows.
+  writer.message(b'E')
+
+columns_of := (body: Binary) ->
+  reader := Reader(body)
+  columns: Column[]
+  for _ in 0..reader.int(2)
+    name := reader.terminated()
+    reader.data 6  # The table's OID and the column's number in it.
+    type := reader.int(4)
+    reader.data 8  # The type's length and modifier, and the format.
+    columns.push { name, type }
+  columns
+
+# The rows that a command's tag counts, as `INSERT 0 5` or `UPDATE 3`; 0 for one of none.
+export affected_of := (tag: String): Int ->
+  words := tag.split(' ')
+  unless words[0] in ['INSERT', 'UPDATE', 'DELETE', 'MERGE', 'SELECT', 'COPY', 'FETCH', 'MOVE']
+    return 0
+  words.last()!.parse_int() else 0
+
+# The error of an ErrorResponse's body: its fields, each after the letter that names it.
+export error_of := (body: Binary): PostgreSQLError ->
+  reader := Reader(body)
+  fields: Map<String, String>
+  while true
+    letter := reader.data(1)
+    break if letter == b"\0"
+    name :=
+      letter.text() else throw IOError('the server sent an error of a field that is not UTF-8')
+    fields[name] = reader.terminated()
+  {
+    message: fields['M'] else 'an error without a message'
+    code: fields['C'] else ''
+    severity: fields['V'] else fields['S'] else ''
+    detail: fields['D']
+  }
+
+# A NUL ends a string of the protocol, so one inside it would cut it short.
+export check_no_nul := (text: String, what: String): void ->
+  throw ValueError("#{what} holds a NUL byte") if "\0" in text
+
+export closed_error := (): ValueError -> ValueError('the connection is closed')
+
+unknown_way := (way: String) ->
+  IOError("the server asks for authentication by #{way}, which the package does not take")
+
+cleartext_without_tls := ->
+  IOError('the server asks for the password in the clear, which goes only over TLS')
+
+unexpected := (message: Message) ->
+  IOError("the server sent a message of type '#{message.type.to_char()}' out of place")

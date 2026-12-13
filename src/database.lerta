@@ -1,0 +1,155 @@
+# The database and its transactions.
+import affected_of, check_no_nul, closed_error, Connection, Options, Result from './connection'
+import PostgreSQLError from './error'
+import Row, Value from './row'
+import value_of from './values'
+import Reader from './message'
+
+## A connection to a PostgreSQL server, as `PostgreSQL.connect` gives one.
+export class PostgreSQL
+  args
+    private connection: Connection
+
+  # The innermost transaction open, whose handle alone runs statements meanwhile.
+  private var current: Transaction?
+
+  ## Connects to the server as the user, to the database if it is given, or else to the one of
+  ## the user's name. With `tls`, the connection goes over TLS once the server has said that it
+  ## takes it, which verifies the server's certificate for the host as `connect_tls` of std:net
+  ## does, against `trusted` if it is given, which goes only with `tls`. A password that the
+  ## server asks for in the clear goes only over TLS: without it, the connection throws then.
+  static connect := (
+    host: String
+    { port = 5432, user: String, password = '', database: String?, tls = false, trusted: String? }
+  ): Promise<PostgreSQL> ->
+    throw ValueError('trusted goes only with tls') if trusted != nil and not tls
+    check_no_nul user, 'the user'
+    check_no_nul password, 'the password'
+    check_no_nul name, 'the database' if name := database
+    options := Options(host, port, user, password, database, tls, trusted)
+    PostgreSQL(await Connection.open(options))
+
+  ## Runs one statement with its parameters by place, for `$1` and on, and gives the number of
+  ## rows that it changed. While a transaction is open, it throws: its handle runs them.
+  execute := (sql: String, parameters: Value[] = []): Promise<Int> ->
+    @check_no_transaction()
+    await @affected_by(sql, parameters)
+
+  ## Runs one statement with its parameters by place, for `$1` and on, and gives the rows that it
+  ## gives. Columns of one name, as `a.id` and `b.id` of a join, throw: `AS` names them apart.
+  ## While a transaction is open, it throws: its handle runs them.
+  query := (sql: String, parameters: Value[] = []): Promise<Row[]> ->
+    @check_no_transaction()
+    await @rows_of(sql, parameters)
+
+  ## Runs the body in a transaction, given its handle, which runs the statements of the
+  ## transaction, and commits it once the body ends, or rolls it back if the body or the commit
+  ## throws, throwing again. While one is open, another throws, as the database's statements do:
+  ## one inside it is the handle's.
+  transaction := (body: (Transaction) -> Promise): Promise ->
+    @check_no_transaction()
+    await @run_transaction(body, nil)
+
+  ## Closes the connection, after which its methods throw. Closing it again does nothing.
+  close := (): void -> @connection.close()
+
+  private
+    check_no_transaction := (): void -> throw ValueError('a transaction is open') if @current
+
+    open_connection := ->
+      throw closed_error() if @connection.is_closed()
+      @connection
+
+    # SAVEPOINT inside a transaction, which ROLLBACK TO undoes alone.
+    run_transaction := (body: (Transaction) -> Promise, outer: Transaction?) ->
+      depth := outer then outer.depth + 1 else 0
+      savepoint := "lerta_pg_#{depth}"
+
+      # Open before its first await, so that what is called meanwhile throws rather than runs in it.
+      transaction := Transaction(depth, database: @)
+      @current = transaction
+      try
+        await @command(depth == 0 then 'BEGIN' else "SAVEPOINT #{savepoint}")
+        await body(transaction)
+        if depth == 0
+          # An error that the body caught aborts the transaction, which COMMIT then rolls back.
+          throw rolled_back() if (await @command('COMMIT')).tag == 'ROLLBACK'
+        else
+          await @command("RELEASE SAVEPOINT #{savepoint}")
+      catch error: Error
+        await @roll_back(depth, savepoint)
+        throw error
+      finally
+        transaction.ended = true
+        @current = outer
+
+    # An error of the rollback would hide that of the body.
+    roll_back := (depth: Int, savepoint: String) ->
+      try
+        await @command(depth == 0 then 'ROLLBACK' else "ROLLBACK TO SAVEPOINT #{savepoint}")
+      catch _: Error
+        pass
+
+    command := (sql: String) -> await @open_connection().run(sql, [])
+
+    affected_by := (sql: String, parameters: Value[]) ->
+      affected_of((await @open_connection().run(sql, parameters)).tag)
+
+    rows_of := (sql: String, parameters: Value[]): Promise<Row[]> ->
+      result := await @open_connection().run(sql, parameters)
+      names := result.columns.map((column) -> column.name).to_array()
+      for index in 0..names.length
+        name := names[index]
+        if name in names[..index]
+          throw ValueError("two columns named '#{name}': name them apart with AS")
+      result.rows.map((row) -> Row(Map(names.zip(values_of(row, result))))).to_array()
+
+rolled_back := ->
+  PostgreSQLError(
+    message: 'the commit rolled back the transaction, which an error that the body caught aborted'
+    code: '25P02'
+    severity: 'ERROR'
+    detail: nil
+  )
+
+# The values of a DataRow's columns, each after its length, -1 for NULL.
+values_of := (row: Binary, result: Result): Value[] ->
+  reader := Reader(row)
+  values: Value[]
+  for column in result.columns[..reader.int(2)]
+    length := reader.int(4)
+    values.push
+      if length < 0
+        nil
+      else
+        value_of(column.type, reader.data(length))
+  values
+
+## The handle of an open transaction, as `PostgreSQL.transaction` gives its body, which runs the
+## statements of the transaction. Once it has ended, or while one inside it is open, its methods
+## throw. One inside another is a savepoint of it, which rolls back alone.
+export class Transaction
+  args
+    private
+      database: PostgreSQL
+      depth: Int
+  private var ended = false
+
+  ## As `PostgreSQL.execute`, in the transaction.
+  execute := (sql: String, parameters: Value[] = []): Promise<Int> ->
+    @check()
+    await @database.affected_by(sql, parameters)
+
+  ## As `PostgreSQL.query`, in the transaction.
+  query := (sql: String, parameters: Value[] = []): Promise<Row[]> ->
+    @check()
+    await @database.rows_of(sql, parameters)
+
+  ## As `PostgreSQL.transaction`, inside this one.
+  transaction := (body: (Transaction) -> Promise): Promise ->
+    @check()
+    await @database.run_transaction(body, @)
+
+  private check := (): void ->
+    throw ValueError('the transaction has ended') if @ended
+    throw ValueError('a transaction inside it is open') unless @database.current == @

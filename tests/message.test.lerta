@@ -1,0 +1,52 @@
+# The messages: the integers and strings of a body, and the lengths that go before it.
+import Reader, Writer from '../src/message'
+import assert_throws, describe, test from 'std:test'
+
+describe 'Writer', ->
+  test 'writes integers big-endian', ->
+    writer := Writer()
+    writer.int 2, 0x0102
+    writer.int 4, 0x03040506
+    assert writer.binary() == b"\x01\x02\x03\x04\x05\x06"
+
+  test 'writes -1 in all the bits', ->
+    writer := Writer()
+    writer.int 4, -1
+    assert writer.binary() == b"\xff\xff\xff\xff"
+
+  test 'writes a string with its NUL', ->
+    writer := Writer()
+    writer.terminated 'ab'
+    assert writer.binary() == b"ab\0"
+
+  test 'writes a message of its type and a length that counts itself', ->
+    writer := Writer()
+    writer.data b'xy'
+    assert writer.message(b'Q') == b"Q\0\0\0\x06xy"
+    assert writer.untyped() == b"\0\0\0\x06xy"
+
+describe 'Reader', ->
+  test 'reads integers big-endian and signed', ->
+    reader := Reader(b"\x01\x02\xff\xff\xff\xff\x80\0")
+    assert reader.int(2) == 0x0102
+    assert reader.int(4) == -1
+    assert reader.int(2) == -0x8000
+    assert reader.ended()
+
+  test 'reads the strings that NULs end', ->
+    reader := Reader(b"ab\0\0c")
+    assert reader.terminated() == 'ab'
+    assert reader.terminated().is_empty()
+    assert reader.rest() == b'c'
+
+  test 'throws for a body shorter than its fields', ->
+    assert_throws IOError('the server sent a message shorter than its fields'), ->
+      Reader(b"\x01").int(2)
+
+  test 'throws for a string without its NUL', ->
+    assert_throws IOError('the server sent a string without its end'), ->
+      Reader(b'ab').terminated()
+
+  test 'throws for a string that is not UTF-8', ->
+    assert_throws IOError('the server sent a string that is not UTF-8'), ->
+      Reader(b"\xff\0").terminated()

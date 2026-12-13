@@ -1,0 +1,10 @@
+# What the package throws for the server's errors.
+
+## What the server fails a statement or the connection with: its SQLSTATE, as `23505` of a
+## duplicate key, its severity, as `ERROR` or `FATAL`, its message, and the detail that it adds to
+## some, or nil.
+export struct PostgreSQLError: Error
+  message: String
+  code: String
+  severity: String
+  detail: String?

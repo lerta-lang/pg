@@ -1,0 +1,91 @@
+# PostgreSQL's messages over a socket, and the big-endian integers and strings that they hold.
+import Socket from 'std:net'
+
+# A message that the server sends: its type, a letter, and its body.
+export struct Message
+  type: Byte
+  body: Binary
+
+# The messages of a connection.
+export class Channel
+  args
+    var socket: Socket
+
+  send := (data: Binary): Promise -> await @socket.write(data)
+
+  receive := (): Promise<Message> ->
+    header := Reader(await @read(5))
+    type := header.data(1)[0]
+    length := header.int(4)
+    throw IOError('the server sent a message shorter than its length') if length < 4
+
+    # A read of no bytes would wait for more, or find the end, after a message of an empty body.
+    { type, body: length == 4 then b'' else await @read(length - 4) }
+
+  # A byte alone, as the server answers SSLRequest.
+  receive_byte := (): Promise<Byte> -> (await @read(1))[0]
+
+  private read := (count: Int) ->
+    await @socket.reader.read_exactly(count) else throw IOError('the server closed the connection')
+
+# Builds a body.
+export class Writer
+  private bytes: Byte[] = []
+
+  # The integer, of the count of bytes, big-endian.
+  int := (count: Int, value: Int): void ->
+    for place in 0..count
+      @bytes.push (value >> (8 * (count - 1 - place)) & 0xFF).to_byte()!
+
+  data := (data: Binary): void -> @bytes.push byte for byte in data
+
+  # A string that a NUL ends.
+  terminated := (text: String): void ->
+    @data text.binary
+    @int 1, 0
+
+  binary := (): Binary -> @bytes.to_binary()
+
+  # The message of the type with the body, after its length, which counts itself.
+  message := (type: Byte): Binary -> b'' + type + @untyped()
+
+  # The body after its length alone, as the messages that start a connection are.
+  untyped := (): Binary ->
+    length := Writer()
+    length.int 4, @bytes.length + 4
+    length.binary() + @binary()
+
+# Reads a body from its start.
+export class Reader
+  args
+    private body: Binary
+  private var at = 0
+
+  ended := (): Bool -> @at >= @body.length
+
+  # The integer of the count of bytes, big-endian and signed, as the protocol's are.
+  int := (count: Int): Int ->
+    @check count
+    var value = 0
+    for place in 0..count
+      value = value << 8 | @body[@at + place].to_int()
+    @at += count
+    sign := 1 << (8 * count - 1)
+    value >= sign then value - 2 * sign else value
+
+  data := (count: Int): Binary ->
+    @check count
+    @at += count
+    @body[(@at - count)..@at]
+
+  # A string that a NUL ends.
+  terminated := (): String ->
+    end := @body.index_of(b"\0", @at) else throw IOError('the server sent a string without its end')
+    text := @body[@at..end]
+    @at = end + 1
+    text.text() else throw IOError('the server sent a string that is not UTF-8')
+
+  rest := (): Binary -> @data(@body.length - @at)
+
+  private check := (count: Int): void ->
+    throw IOError('the server sent a message shorter than its fields') if @at + count > @body.length
