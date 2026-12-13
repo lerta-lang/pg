@@ -313,22 +313,22 @@ if PORT != nil
       results := await queries.awaited()
       assert results.map((rows) -> rows[0].int('n')).to_array() == [n for n in 0..10]
 
-    test 'runs those before and after one cancelled while it waits its turn', ->
+    test 'runs those before and after one cancelled while it waits its turn, but not it', ->
       db := await connect()
+      table := await new_table(db, 'id int')
       first := db.query('SELECT pg_sleep(0.2), 1 AS n')
-      second := db.query('SELECT 2 AS n')
-      third := db.query('SELECT 3 AS n')
+      second := db.execute("INSERT INTO #{table} VALUES (2)")
+      third := db.query("SELECT COUNT(*) AS n FROM #{table}")
       second.cancel()
       await assert_rejects(CancelledError('cancelled'), second)
       assert (await first)[0].int('n') == 1
-      assert (await third)[0].int('n') == 3
+      assert (await third)[0].int('n') == 0
       assert await one(db) == 1
 
     test 'closes the connection for a statement cancelled in its exchange', ->
       db := await connect()
       running := db.query('SELECT pg_sleep(1)')
       waiting := db.query('SELECT 1')
-      await sleep(0.1)
       running.cancel()
       await assert_rejects(CancelledError('cancelled'), running)
       await assert_rejects(ValueError('the connection is closed'), waiting)

@@ -36,7 +36,7 @@ db.close()
   - SCRAM checks the server's signature, so that a server that does not know the password cannot pass for one that does.
   - The password is taken as it is, without SASLprep, which only a password of characters that SASLprep maps would need.
 - **Not supported:** notifications of `LISTEN`, which are dropped, and `COPY`: `COPY ... FROM STDIN` is failed, the server's error, and what `COPY ... TO STDOUT` sends is dropped, its rows counted.
-- **One at a time.** A connection runs one statement at a time: those called meanwhile wait their turn. A cancel of one that waits its turn takes it out of the line; one of a statement under way closes the connection, which cannot tell where the server's answer ends.
+- **One at a time.** A connection runs one statement at a time: those called meanwhile wait their turn. Cancelling a statement that waits its turn takes it out of the line; cancelling one under way closes the connection, which cannot tell where the server's answer ends.
 - The connection talks UTF-8.
 
 ## Tests
