@@ -46,7 +46,10 @@ export class PostgreSQL
   ## transaction, and commits it once the body ends, or rolls it back if the body or the commit
   ## throws, throwing again. While one is open, another throws, as the database's statements do:
   ## one inside it is the handle's.
-  transaction := (body: (Transaction) -> Promise): Promise ->
+  transaction := (body: (Transaction) -> Promise): Promise -> await @from_transaction(valued(body))
+
+  ## As `transaction`, giving what the body gives.
+  from_transaction := <T>(body: (Transaction) -> Promise<T>): Promise<T> ->
     @check_no_transaction()
     await @run_transaction(body, nil)
 
@@ -61,7 +64,7 @@ export class PostgreSQL
       @connection
 
     # SAVEPOINT inside a transaction, which ROLLBACK TO undoes alone.
-    run_transaction := (body: (Transaction) -> Promise, outer: Transaction?) ->
+    run_transaction := <T>(body: (Transaction) -> Promise<T>, outer: Transaction?): Promise<T> ->
       depth := outer then outer.depth + 1 else 0
       savepoint := "lerta_pg_#{depth}"
 
@@ -70,12 +73,13 @@ export class PostgreSQL
       @current = transaction
       try
         await @command(depth == 0 then 'BEGIN' else "SAVEPOINT #{savepoint}")
-        await body(transaction)
+        value := await body(transaction)
         if depth == 0
           # An error that the body caught aborts the transaction, which COMMIT then rolls back.
           throw rolled_back() if (await @command('COMMIT')).tag == 'ROLLBACK'
         else
           await @command("RELEASE SAVEPOINT #{savepoint}")
+        value
       catch error: Error
         await @roll_back(depth, savepoint)
         throw error
@@ -146,10 +150,19 @@ export class Transaction
     await @database.rows_of(sql, parameters)
 
   ## As `PostgreSQL.transaction`, inside this one.
-  transaction := (body: (Transaction) -> Promise): Promise ->
+  transaction := (body: (Transaction) -> Promise): Promise -> await @from_transaction(valued(body))
+
+  ## As `PostgreSQL.from_transaction`, inside this one.
+  from_transaction := <T>(body: (Transaction) -> Promise<T>): Promise<T> ->
     @check()
     await @database.run_transaction(body, @)
 
   private check := (): void ->
     throw ValueError('the transaction has ended') if @ended
     throw ValueError('a transaction inside it is open') unless @database.current == @
+
+# The body, giving a value that no one reads, as a type argument cannot be void.
+valued := (body: (Transaction) -> Promise) ->
+  (transaction: Transaction) ->
+    await body(transaction)
+    true

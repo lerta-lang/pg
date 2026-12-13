@@ -18,6 +18,7 @@ db.close()
 | `db.execute(sql, parameters = []): Promise<Int>` | Runs one statement and gives the rows that it inserted, updated, deleted or selected, as its command tag counts them, or 0 for a statement whose tag counts none. |
 | `db.query(sql, parameters = []): Promise<Row[]>` | Runs one statement and gives its rows, as of `SELECT` or `RETURNING`. Columns of one name throw: name them apart with `AS`. |
 | `db.transaction(body: (Transaction) -> Promise): Promise` | Runs the body in a transaction, given its handle, which runs its statements: commits it once the body ends, or rolls it back if the body or the commit throws, and throws again. A commit that the server turns into a rollback, as after an error that the body caught, which aborts the transaction, throws a `PostgreSQLError` of `25P02`. One inside another is a savepoint, which rolls back alone. While one is open, the database's own statements throw. |
+| `db.from_transaction<T>(body: (Transaction) -> Promise<T>): Promise<T>` | As `transaction`, giving what the body gives. |
 | `db.close(): void` | Closes the connection; the methods throw after it. |
 | `Value` | `(Bool \| Int \| Float \| String \| Binary)?`, as below. |
 | `Row` | A row, whose columns `bool`, `int`, `float`, `text`, `blob` and `value` read by name, and `names` lists. |

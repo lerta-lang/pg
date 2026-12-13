@@ -441,6 +441,43 @@ if PORT != nil
         .to_array()
       assert ids == [1, 3]
 
+    test 'gives what the body gives, inside another too', ->
+      db := await connect()
+      table := await new_table(db, 'id int')
+      outer := (tx: Transaction) ->
+        inner := (inner_tx: Transaction) ->
+          await inner_tx.execute("INSERT INTO #{table} VALUES (1)")
+          'inner'
+        "#{await tx.from_transaction(inner)} in outer"
+      assert await db.from_transaction(outer) == 'inner in outer'
+      assert await count(db, table) == 1
+
+    test 'gives a value of any type, nil too', ->
+      db := await connect()
+      assert
+        await db.from_transaction((tx) -> (await tx.query('SELECT NULL AS n'))[0].value('n')) == nil
+      assert await db.from_transaction((tx) -> (await tx.query('SELECT 2 AS n'))[0].int('n')) == 2
+
+    test 'rolls back if a body of a value throws, and throws again', ->
+      db := await connect()
+      table := await new_table(db, 'id int')
+      body := (tx: Transaction): Promise<Int> ->
+        await tx.execute("INSERT INTO #{table} VALUES (1)")
+        throw ValueError('stop')
+      await assert_rejects(ValueError('stop'), db.from_transaction(body))
+      assert await count(db, table) == 0
+
+    test 'throws for from_transaction while one is open, or by a handle that has ended', ->
+      db := await connect()
+      var ended: Transaction?
+      outer := (tx: Transaction) ->
+        ended = tx
+        open := ValueError('a transaction is open')
+        await assert_rejects(open, db.from_transaction((_tx) -> 1))
+      await db.transaction(outer)
+      inner := (_tx: Transaction) -> 1
+      await assert_rejects(ValueError('the transaction has ended'), ended!.from_transaction(inner))
+
     test 'commits one inside another with the outer', ->
       db := await connect()
       table := await new_table(db, 'id int')
