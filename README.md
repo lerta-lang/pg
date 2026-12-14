@@ -2,7 +2,7 @@
 
 A PostgreSQL client for Lerta, which speaks PostgreSQL's protocol itself, over std:net, so it needs no client library on the system.
 
-A package takes it as a dependency in its `package.llit`: `dependencies: { 'pg': 'github.com/lerta-lang/pg@0.1.0' }`.
+A package takes it as a dependency by `lerta add github.com/lerta-lang/pg`, which writes its newest version to the package's `package.llit`.
 
 ```lerta
 import PostgreSQL from 'pg'
