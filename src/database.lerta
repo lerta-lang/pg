@@ -2,6 +2,7 @@
 import affected_of, check_no_nul, closed_error, Connection, Options, Result from './connection'
 import PostgreSQLError from './error'
 import Row, Value from './row'
+import is_transaction_control from './sql'
 import value_of from './values'
 import Reader from './message'
 
@@ -96,11 +97,20 @@ export class PostgreSQL
 
     command := (sql: String) -> await @open_connection().run(sql, [])
 
+    # A statement that it is given, which may not begin or end a transaction, as the package keeps
+    # them itself.
+    run := (sql: String, parameters: Value[]) ->
+      if is_transaction_control(sql)
+        throw ValueError(
+          'a statement that begins or ends a transaction, which transaction runs: ' + sql
+        )
+      await @open_connection().run(sql, parameters)
+
     affected_by := (sql: String, parameters: Value[]) ->
-      affected_of((await @open_connection().run(sql, parameters)).tag)
+      affected_of((await @run(sql, parameters)).tag)
 
     rows_of := (sql: String, parameters: Value[]): Promise<Row[]> ->
-      result := await @open_connection().run(sql, parameters)
+      result := await @run(sql, parameters)
       names := result.columns.map((column) -> column.name).to_array()
       for index in 0..names.length
         name := names[index]

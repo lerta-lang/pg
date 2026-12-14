@@ -354,6 +354,25 @@ if PORT != nil
       assert error.detail == 'Key (id)=(1) already exists.'
 
   describe 'transaction', ->
+    test 'is the only way to begin or end one', ->
+      db := await connect()
+      refused := (sql: String) ->
+        ValueError('a statement that begins or ends a transaction, which transaction runs: ' + sql)
+      await assert_rejects(refused('BEGIN'), db.execute('BEGIN'))
+      await assert_rejects(refused('START TRANSACTION'), db.execute('START TRANSACTION'))
+      await assert_rejects(refused("-- c\nabort"), db.query("-- c\nabort"))
+      await db.execute('CREATE TEMPORARY TABLE refused (id int)')
+      body := (tx: Transaction): Promise ->
+        await tx.execute('INSERT INTO refused (id) VALUES (1)')
+        await assert_rejects(refused('COMMIT'), tx.execute('COMMIT'))
+        await assert_rejects(refused('/* c */ END'), tx.query('/* c */ END'))
+        await assert_rejects(refused('SAVEPOINT s'), tx.execute('SAVEPOINT s'))
+        await assert_rejects(refused('RELEASE s'), tx.execute('RELEASE s'))
+        await assert_rejects(refused('ROLLBACK TO s'), tx.execute('ROLLBACK TO s'))
+        throw ValueError('stop')
+      await assert_rejects(ValueError('stop'), db.transaction(body))
+      assert (await db.query('SELECT count(*) AS n FROM refused'))[0].int('n') == 0
+
     count := (db: PostgreSQL, table: String) ->
       (await db.query("SELECT COUNT(*) AS n FROM #{table}"))[0].int('n')
 
