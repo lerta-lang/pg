@@ -2,9 +2,11 @@
 
 # The blanks, comments and empty statements before the first word.
 SKIPPED := '(?i)^(?:\s|;|--[^\n]*|/\*(?s:.)*?\*/)*'
+
 # The first words that begin or end a transaction or a savepoint.
 TRANSACTION_CONTROL := Regex
   SKIPPED + '(?:begin|start|commit|end|rollback|abort|savepoint|release|prepare\s+transaction)\b'
+
 # Those that finish a prepared transaction, which run outside one and leave the session's alone.
 PREPARED_END := Regex(SKIPPED + '(?:commit|rollback)\s+prepared\b')
 
