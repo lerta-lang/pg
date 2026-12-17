@@ -232,7 +232,7 @@ export class Connection
           when b'Z' then break
           else throw unexpected(message)
       throw error if error
-      Result(tag, columns, rows)
+      Result({ tag, columns, rows })
 
 # The most parameters that a count of two bytes holds.
 MAX_PARAMETERS := 0xFFFF

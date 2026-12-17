@@ -19,15 +19,19 @@ export class PostgreSQL
   ## takes it, which verifies the server's certificate for the host as `connect_tls` of std:net
   ## does, against `trusted` if it is given, which goes only with `tls`. A password that the
   ## server asks for in the clear goes only over TLS: without it, the connection throws then.
-  static connect := (
-    host: String
-    { port = 5432, user: String, password = '', database: String?, tls = false, trusted: String? }
-  ): Promise<PostgreSQL> ->
+  static connect := (host: String, {
+    port = 5432
+    user: String
+    password = ''
+    database: String?
+    tls = false
+    trusted: String?
+  }): Promise<PostgreSQL> ->
     throw ValueError('trusted goes only with tls') if trusted != nil and not tls
     check_no_nul user, 'the user'
     check_no_nul password, 'the password'
     check_no_nul name, 'the database' if name := database
-    options := Options(host, port, user, password, database, tls, trusted)
+    options := Options({ host, port, user, password, database, tls, trusted })
     PostgreSQL(await Connection.open(options))
 
   ## Runs one statement with its parameters by place, for `$1` and on, and gives the number of
@@ -70,7 +74,7 @@ export class PostgreSQL
       savepoint := "lerta_pg_#{depth}"
 
       # Open before its first await, so that what is called meanwhile throws rather than runs in it.
-      transaction := Transaction(depth, database: @)
+      transaction := Transaction({ depth, database: @ })
       @current = transaction
       try
         await @command(depth == 0 then 'BEGIN' else "SAVEPOINT #{savepoint}")

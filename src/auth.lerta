@@ -31,7 +31,7 @@ export class Scram
     throw IOError('the server changed the nonce of SCRAM') unless nonce.starts_with(@nonce)
     throw malformed() unless iterations in 1..=0xFFFFFFFF
 
-    salted := pbkdf2(SHA256, @password.binary, salt, iterations: iterations, length: 32)
+    salted := pbkdf2(SHA256, @password.binary, salt, { iterations, length: 32 })
     client_key := hmac(SHA256, salted, b'Client Key')
     without_proof := "c=biws,r=#{nonce}"
     message := b"#{@first_bare()},#{text},#{without_proof}"
